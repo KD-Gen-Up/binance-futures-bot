@@ -58,6 +58,10 @@ See `.env.example`. Start with a single liquid symbol (for example BTCUSDT), 15m
 - `app/notifications`: Telegram approval workflow
 - `app/storage`: SQLite persistence for pending/processed signals
 
+## Binance conditional-order API note
+
+USDⓈ-M Futures conditional orders (including Stop Loss and Take Profit) are sent through Binance's Algo Service endpoint `/fapi/v1/algoOrder` with `triggerPrice`. The legacy `/fapi/v1/order` route for these order types is no longer supported after the December 9, 2025 migration. See the [official Binance Futures API documentation](https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/New-Algo-Order).
+
 ## Limitations
 
 This starter implementation does not guarantee fills, stop execution, profitability or uninterrupted connectivity. Market gaps, slippage, exchange outages and API changes can cause losses even on live markets. Keep the bot on Testnet and monitor it during testing.

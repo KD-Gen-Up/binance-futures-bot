@@ -46,10 +46,28 @@ class Database:
             row = await cur.fetchone()
             return dict(row) if row else None
 
+    async def claim_pending_signal(self, signal_id: int, ttl_minutes: int = 5) -> bool:
+        """Atomically claim a fresh pending signal; prevents double-click execution."""
+        if ttl_minutes < 1:
+            raise ValueError("ttl_minutes must be positive")
+        async with aiosqlite.connect(self.path) as db:
+            cur = await db.execute(
+                """UPDATE signals SET status='PROCESSING'
+                   WHERE id=? AND status='PENDING'
+                   AND created_at >= datetime('now', ?)""",
+                (signal_id, f"-{ttl_minutes} minutes"),
+            )
+            if cur.rowcount == 0:
+                await db.execute(
+                    """UPDATE signals SET status='EXPIRED'
+                       WHERE id=? AND status='PENDING'
+                       AND created_at < datetime('now', ?)""",
+                    (signal_id, f"-{ttl_minutes} minutes"),
+                )
+            await db.commit()
+            return cur.rowcount == 1
+
     async def set_status(self, signal_id: int, status: str):
         async with aiosqlite.connect(self.path) as db:
             await db.execute("UPDATE signals SET status=? WHERE id=?", (status, signal_id))
             await db.commit()
-
-    async def expire_pending(self, signal_id: int):
-        await self.set_status(signal_id, "EXPIRED")

@@ -1,0 +1,8 @@
+python-binance>=1.0.29,<2.0
+pandas>=2.2,<3.0
+numpy>=2.0,<3.0
+aiogram>=3.13,<4.0
+pydantic-settings>=2.5,<3.0
+aiosqlite>=0.20,<1.0
+pytest>=8.3,<9.0
+pytest-asyncio>=0.24,<2.0

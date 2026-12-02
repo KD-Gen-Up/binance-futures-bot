@@ -22,6 +22,34 @@ def _price_to_tick(value: float, tick: float, rounding) -> str:
     return format(rounded, "f")
 
 
+async def _place_conditional_close(client, *, symbol: str, side: str,
+                                   order_type: str, trigger_price: str):
+    # Binance moved USD-M Futures conditional orders to the Algo Service.
+    # python-binance's standard futures_create_order still targets /fapi/v1/order.
+    return await client._request_futures_api(
+        "post",
+        "algoOrder",
+        signed=True,
+        data={
+            "algoType": "CONDITIONAL",
+            "symbol": symbol,
+            "side": side,
+            "type": order_type,
+            "triggerPrice": trigger_price,
+            "closePosition": "true",
+            "workingType": "MARK_PRICE",
+        },
+    )
+
+
+async def _cancel_protective_orders(client, symbol: str):
+    # Conditional orders and regular orders are maintained by separate services.
+    await client._request_futures_api(
+        "delete", "algoOpenOrders", signed=True, data={"symbol": symbol}
+    )
+    await client.futures_cancel_all_open_orders(symbol=symbol)
+
+
 async def execute_approved_signal(client, settings, signal: dict, dry_run: bool = True) -> str:
     if not settings.binance_testnet:
         raise RuntimeError("Live trading is disabled")
@@ -79,19 +107,19 @@ async def execute_approved_signal(client, settings, signal: dict, dry_run: bool 
         newOrderRespType="RESULT",
     )
     try:
-        await client.futures_create_order(
-            symbol=symbol, side=exit_side, type="STOP_MARKET",
-            stopPrice=stop_price, closePosition="true", workingType="MARK_PRICE",
+        await _place_conditional_close(
+            client, symbol=symbol, side=exit_side,
+            order_type="STOP_MARKET", trigger_price=stop_price,
         )
-        await client.futures_create_order(
-            symbol=symbol, side=exit_side, type="TAKE_PROFIT_MARKET",
-            stopPrice=target_price, closePosition="true", workingType="MARK_PRICE",
+        await _place_conditional_close(
+            client, symbol=symbol, side=exit_side,
+            order_type="TAKE_PROFIT_MARKET", trigger_price=target_price,
         )
     except Exception:
         # Cancel any partially installed protection before flattening, then surface
         # the failure so the operator can verify the account state manually.
         try:
-            await client.futures_cancel_all_open_orders(symbol=symbol)
+            await _cancel_protective_orders(client, symbol)
         finally:
             try:
                 current_positions = await client.futures_position_information(symbol=symbol)

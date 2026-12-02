@@ -1,3 +1,5 @@
+from decimal import Decimal, ROUND_DOWN, ROUND_UP
+
 from app.risk.manager import calculate_quantity, validate_leverage, RiskError
 
 
@@ -14,6 +16,12 @@ async def _symbol_filters(client, symbol: str):
     return float(lot["stepSize"]), float(lot["minQty"]), float(price["tickSize"])
 
 
+def _price_to_tick(value: float, tick: float, rounding) -> str:
+    price, step = Decimal(str(value)), Decimal(str(tick))
+    rounded = (price / step).to_integral_value(rounding=rounding) * step
+    return format(rounded, "f")
+
+
 async def execute_approved_signal(client, settings, signal: dict, dry_run: bool = True) -> str:
     if not settings.binance_testnet:
         raise RuntimeError("Live trading is disabled")
@@ -28,24 +36,44 @@ async def execute_approved_signal(client, settings, signal: dict, dry_run: bool 
     if active:
         raise RiskError("An open futures position already exists; refusing a new entry")
 
+    symbol = signal["symbol"]
+    mark_data = await client.futures_mark_price(symbol=symbol)
+    current_price = float(mark_data["markPrice"])
+    signal_entry = float(signal["entry"])
+    deviation = abs(current_price - signal_entry) / signal_entry
+    if deviation > settings.max_entry_deviation_pct:
+        raise RiskError(
+            f"Signal is stale: mark price moved {deviation:.2%} from signal entry; "
+            "wait for a new signal"
+        )
+
+    stop = float(signal["stop_loss"])
+    target = float(signal["take_profit"])
+    is_long = signal["side"] == "LONG"
+    if is_long and not stop < current_price < target:
+        raise RiskError("Current price has crossed the signal stop or target; refusing entry")
+    if not is_long and not target < current_price < stop:
+        raise RiskError("Current price has crossed the signal stop or target; refusing entry")
+
     balances = await client.futures_account_balance()
     usdt = next((float(x["balance"]) for x in balances if x["asset"] == "USDT"), 0.0)
-    step, min_qty, tick = await _symbol_filters(client, signal["symbol"])
+    step, min_qty, tick = await _symbol_filters(client, symbol)
     qty = calculate_quantity(
-        equity=usdt, entry=float(signal["entry"]), stop=float(signal["stop_loss"]),
+        equity=usdt, entry=current_price, stop=stop,
         risk_fraction=settings.risk_per_trade, step_size=step,
         min_qty=min_qty, min_notional=settings.min_notional_usdt,
     )
     if dry_run:
-        return f"DRY RUN: {signal['side']} {signal['symbol']} qty={qty:g}; no orders sent."
+        return f"DRY RUN: {signal['side']} {symbol} qty={qty:g}; no orders sent."
 
-    symbol = signal["symbol"]
-    side = "BUY" if signal["side"] == "LONG" else "SELL"
-    exit_side = "SELL" if side == "BUY" else "BUY"
+    side = "BUY" if is_long else "SELL"
+    exit_side = "SELL" if is_long else "BUY"
+    stop_rounding = ROUND_DOWN if is_long else ROUND_UP
+    target_rounding = ROUND_UP if is_long else ROUND_DOWN
+    stop_price = _price_to_tick(stop, tick, stop_rounding)
+    target_price = _price_to_tick(target, tick, target_rounding)
 
     await client.futures_change_leverage(symbol=symbol, leverage=settings.leverage)
-    # Entry is a market order. If either protective order fails, immediately attempt
-    # to flatten the position; never leave an unprotected position intentionally.
     entry_order = await client.futures_create_order(
         symbol=symbol, side=side, type="MARKET", quantity=qty,
         newOrderRespType="RESULT",
@@ -53,20 +81,28 @@ async def execute_approved_signal(client, settings, signal: dict, dry_run: bool 
     try:
         await client.futures_create_order(
             symbol=symbol, side=exit_side, type="STOP_MARKET",
-            stopPrice=round(float(signal["stop_loss"]) / tick) * tick,
-            closePosition="true", workingType="MARK_PRICE",
+            stopPrice=stop_price, closePosition="true", workingType="MARK_PRICE",
         )
         await client.futures_create_order(
             symbol=symbol, side=exit_side, type="TAKE_PROFIT_MARKET",
-            stopPrice=round(float(signal["take_profit"]) / tick) * tick,
-            closePosition="true", workingType="MARK_PRICE",
+            stopPrice=target_price, closePosition="true", workingType="MARK_PRICE",
         )
     except Exception:
+        # Cancel any partially installed protection before flattening, then surface
+        # the failure so the operator can verify the account state manually.
         try:
-            await client.futures_create_order(
-                symbol=symbol, side=exit_side, type="MARKET",
-                quantity=qty, reduceOnly="true",
-            )
+            await client.futures_cancel_all_open_orders(symbol=symbol)
         finally:
-            raise
+            try:
+                current_positions = await client.futures_position_information(symbol=symbol)
+                position_qty = sum(
+                    abs(float(p.get("positionAmt", 0))) for p in current_positions
+                )
+                if position_qty > 0:
+                    await client.futures_create_order(
+                        symbol=symbol, side=exit_side, type="MARKET",
+                        quantity=position_qty, reduceOnly="true",
+                    )
+            finally:
+                raise
     return f"Orders submitted. Entry order ID: {entry_order.get('orderId')}; qty={qty:g}"

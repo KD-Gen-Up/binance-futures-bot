@@ -41,6 +41,7 @@ class Settings(BaseSettings):
     leverage: int = Field(default=2, ge=1, le=20)
     max_open_positions: int = Field(default=1, ge=1, le=5)
     min_notional_usdt: float = Field(default=10, gt=0)
+    max_entry_deviation_pct: float = Field(default=0.005, gt=0, le=0.05)
 
     @field_validator("symbols")
     @classmethod

@@ -30,7 +30,10 @@ class TelegramController:
         async def status_handler(message: Message):
             if not self._authorized(message.from_user.id):
                 return
-            mode = "DRY RUN" if self.settings.dry_run else "TESTNET ORDERS"
+            if not self.settings.trading_enabled:
+                mode = "SIGNALS ONLY — ордера отключены"
+            else:
+                mode = "DRY RUN" if self.settings.dry_run else "TESTNET ORDERS"
             await message.answer(f"Сканирование: {'пауза' if self.paused else 'включено'}. Режим: {mode}.")
 
         @self.dp.message(Command("pause"))
@@ -51,11 +54,16 @@ class TelegramController:
                 await callback.answer("Нет доступа", show_alert=True)
                 return
             signal_id = int(callback.data.split(":", 1)[1])
-            signal = await self.database.get_signal(signal_id)
-            if not signal or signal["status"] != "PENDING":
-                await callback.answer("Сигнал уже обработан", show_alert=True)
+            claimed = await self.database.claim_pending_signal(signal_id, ttl_minutes=5)
+            if not claimed:
+                await callback.answer("Сигнал уже обработан или устарел (срок — 5 минут)", show_alert=True)
+                await callback.message.edit_reply_markup(reply_markup=None)
                 return
-            await self.database.set_status(signal_id, "PROCESSING")
+            signal = await self.database.get_signal(signal_id)
+            if not signal:
+                await self.database.set_status(signal_id, "FAILED")
+                await callback.answer("Сигнал не найден", show_alert=True)
+                return
             try:
                 result = await self.executor(signal)
                 await self.database.set_status(signal_id, "EXECUTED")
@@ -90,7 +98,7 @@ class TelegramController:
             f"Вход: {signal.entry:.6g}\nСтоп: {signal.stop_loss:.6g}\n"
             f"Цель: {signal.take_profit:.6g}\nATR: {signal.atr:.6g}\n"
             f"Причина: {signal.reason}\n\n"
-            "Подтверждение обработает сигнал в соответствии с настройками Testnet."
+            "Кнопка подтверждения действует 5 минут. Ордеры отправляются только при включённом режиме Testnet."
         )
         await self.bot.send_message(self.settings.telegram_allowed_user_id, message, reply_markup=keyboard)
 
